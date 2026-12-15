@@ -297,6 +297,9 @@ func main() {
 func initSelfNodeRemediationManager(mgr manager.Manager) {
 	setupLog.Info("Starting as a manager that installs the daemonset")
 
+	// The trusted-namespace boundary (CVE-2026-133354): see boundary_setup.go.
+	trust, gate := setupBoundary(mgr)
+
 	if err := webhookv1alpha1.SetupSNRConfigWebhookWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create webhook", "webhook", "SelfNodeRemediationConfig")
 		os.Exit(1)
@@ -307,7 +310,7 @@ func initSelfNodeRemediationManager(mgr manager.Manager) {
 		os.Exit(1)
 	}
 
-	if err := webhookv1alpha1.SetupSNRWebhookWithManager(mgr); err != nil {
+	if err := webhookv1alpha1.SetupSNRWebhookWithManager(mgr, trust); err != nil {
 		setupLog.Error(err, "unable to create webhook", "webhook", "SelfNodeRemediation")
 		os.Exit(1)
 	}
@@ -317,6 +320,9 @@ func initSelfNodeRemediationManager(mgr manager.Manager) {
 		setupLog.Error(err, "failed to get deployed namespace from env var")
 		os.Exit(1)
 	}
+
+	// Report objects that the boundary is about to start ignoring.
+	runBoundaryPreflight(mgr, trust)
 
 	calculator := reboot.NewCalculator(
 		mgr.GetClient(),
@@ -363,6 +369,7 @@ func initSelfNodeRemediationManager(mgr manager.Manager) {
 		RebootDurationCalculator: calculator,
 		MyNodeName:               myNodeName,
 		MyNamespace:              ns,
+		Gate:                     gate,
 		IsAgent:                  false,
 	}
 
@@ -416,6 +423,10 @@ func initSelfNodeRemediationAgent(mgr manager.Manager) {
 		setupLog.Error(err, "unable to get the deployment namespace")
 		os.Exit(1)
 	}
+
+	// Same trusted-namespace boundary as the manager: the agent must ignore
+	// foreign-namespace CRs too (it is the component that reboots the node).
+	_, gate := setupBoundary(mgr)
 
 	softwareRebootEnabled, err := watchdog.IsSoftwareRebootEnabled()
 	if err != nil {
@@ -507,6 +518,7 @@ func initSelfNodeRemediationAgent(mgr manager.Manager) {
 		Rebooter:    rebooter,
 		MyNodeName:  myNodeName,
 		MyNamespace: ns,
+		Gate:        gate,
 		IsAgent:     true,
 	}
 
