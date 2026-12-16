@@ -24,6 +24,14 @@ spec:
           hostPath:
             path: /dev
             type: Directory
+        # Watchdog safety: read-only access to the host sysfs so agents can
+        # probe /sys/class/watchdog (nowayout, state) and
+        # /sys/module/<driver>/parameters without ever opening the device
+        # (RHWA-1068).
+        - name: sys
+          hostPath:
+            path: /sys
+            type: Directory
       serviceAccountName: self-node-remediation-controller-manager
       priorityClassName: system-node-critical
       affinity:
@@ -103,6 +111,9 @@ spec:
         volumeMounts:
           - name: devices
             mountPath: /dev
+          - name: sys
+            mountPath: /sys
+            readOnly: true
         securityContext:
           privileged: true
           readOnlyRootFilesystem: true

@@ -3,6 +3,7 @@ package reboot
 import (
 	"context"
 	"os"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -20,7 +21,7 @@ var _ = Describe("Rebooter tests", func() {
 	Describe("Crash on start", func() {
 		BeforeEach(func() {
 			wd := watchdog.NewFake(false)
-			rebooter = &watchdogRebooter{wd, ctrl.Log.WithName("fake rebooter"), fakeSoftwareReboot}
+			rebooter = &watchdogRebooter{wd: wd, log: ctrl.Log.WithName("fake rebooter"), softwareRebootHook: fakeSoftwareReboot}
 
 		})
 
@@ -89,7 +90,65 @@ var _ = Describe("Rebooter tests", func() {
 			Expect(err.Error()).To(ContainSubstring("/nonexistent/reboot -f"))
 		})
 	})
+
+	Describe("Fencing gate (watchdog maintenance mode)", func() {
+		var gate *fakeGate
+
+		BeforeEach(func() {
+			_ = os.Setenv(watchdog.IsSoftwareRebootEnabledEnvVar, "true")
+			DeferCleanup(func() { _ = os.Unsetenv(watchdog.IsSoftwareRebootEnabledEnvVar) })
+
+			gate = &fakeGate{}
+			wd := watchdog.NewFake(true)
+			rebooter = &watchdogRebooter{
+				wd:                 wd,
+				log:                ctrl.Log.WithName("fake rebooter"),
+				softwareRebootHook: fakeSoftwareReboot,
+				fencingGate:        gate,
+			}
+			go func() {
+				defer GinkgoRecover()
+				_ = wd.Start(context.Background())
+			}()
+			Eventually(wd.Started(), time.Second).Should(BeClosed())
+			Eventually(func() watchdog.WatchdogStatus {
+				return wd.Status()
+			}, time.Second, 50*time.Millisecond).Should(Equal(watchdog.Armed))
+		})
+
+		AfterEach(func() {
+			isSoftwareRebootCalled = false
+		})
+
+		It("should suppress the watchdog fencing while maintenance mode is active", func() {
+			gate.allowed = false
+			Expect(rebooter.Reboot()).To(Succeed())
+			// No software reboot either: no self-initiated reboot of
+			// any kind.
+			Expect(isSoftwareRebootCalled).To(BeFalse())
+			// The watchdog was NOT triggered (no fencing).
+			Expect(rebooter.wd.Status()).To(Equal(watchdog.Armed))
+		})
+
+		It("should re-enable fencing when the gate opens", func() {
+			gate.allowed = false
+			Expect(rebooter.Reboot()).To(Succeed())
+			Expect(rebooter.wd.Status()).To(Equal(watchdog.Armed))
+
+			gate.allowed = true
+			Expect(rebooter.Reboot()).To(Succeed())
+			Expect(rebooter.wd.Status()).To(Equal(watchdog.Triggered))
+			Expect(isSoftwareRebootCalled).To(BeFalse())
+		})
+	})
 })
+
+// fakeGate is a controllable FencingGate for tests.
+type fakeGate struct {
+	allowed bool
+}
+
+func (g *fakeGate) FencingAllowed() bool { return g.allowed }
 
 func fakeSoftwareReboot() error {
 	isSoftwareRebootCalled = true

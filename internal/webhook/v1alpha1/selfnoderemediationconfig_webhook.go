@@ -87,6 +87,7 @@ func (v *SNRConfigValidator) ValidateCreate(_ context.Context, snrConfig *remedi
 	selfNodeRemediationConfigLog.Info("validate create", "name", snrConfig.Name)
 
 	warnings := validatePeerTimeoutSafety(snrConfig)
+	warnings = append(warnings, validateWatchdogSafety(snrConfig)...)
 
 	return warnings, errors.NewAggregate([]error{
 		validateTimes(snrConfig),
@@ -103,6 +104,7 @@ func (v *SNRConfigValidator) ValidateUpdate(_ context.Context, _, snrConfig *rem
 	selfNodeRemediationConfigLog.Info("validate update", "name", snrConfig.Name)
 
 	warnings := validatePeerTimeoutSafety(snrConfig)
+	warnings = append(warnings, validateWatchdogSafety(snrConfig)...)
 
 	return warnings, errors.NewAggregate([]error{
 		validateTimes(snrConfig),
@@ -329,4 +331,37 @@ func validateSingleton(snrConfig *remediationv1alpha1.SelfNodeRemediationConfig)
 	}
 
 	return nil
+}
+
+// validateWatchdogSafety validates ONLY the new watchdog-safety fields and
+// returns their admission warnings. Per the design's compatibility
+// contract, webhook rules cover only the new fields; existing fields'
+// validation is never tightened.
+//
+// The fields themselves are enum-constrained by the CRD schema; this
+// function adds the human-facing Warning when a field requests a dangerous
+// posture (an admission Warning is the only enforceable acknowledgement -
+// the CSV and docs spell out the consequences).
+func validateWatchdogSafety(snrConfig *remediationv1alpha1.SelfNodeRemediationConfig) admission.Warnings {
+	var warnings admission.Warnings
+
+	if policy := snrConfig.Spec.WatchdogNowayoutPolicy; policy != nil &&
+		*policy == remediationv1alpha1.WatchdogNowayoutPolicyAllowNowayout {
+		warnings = append(warnings,
+			"watchdogNowayoutPolicy=AllowNowayout opts in to arming nowayout watchdogs. "+
+				"An armed nowayout device can never be stopped - not by the magic close, not by killing the agent: "+
+				"the node reboots unconditionally when the timeout expires if nothing pets it, and a disarm request "+
+				"puts it in nowayout-hold (petting forever, fencing suppressed). "+
+				"Only set AllowNowayout on nodes whose unconditional-reboot semantics you accept.")
+	}
+
+	if mode := snrConfig.Spec.WatchdogMode; mode != nil && *mode == remediationv1alpha1.WatchdogModeDisarmed {
+		warnings = append(warnings,
+			"watchdogMode=Disarmed puts every agent into maintenance mode: detection and reporting stay on, "+
+				"but ALL self-initiated fencing (watchdog stop-petting and software reboot) is suppressed until "+
+				"the mode is set back to Armed. Remediation CRs are deferred while disarmed; pause Node Healthcheck "+
+				"when disarming, and alert on a disarm active for more than 24h.")
+	}
+
+	return warnings
 }

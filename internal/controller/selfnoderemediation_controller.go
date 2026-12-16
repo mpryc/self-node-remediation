@@ -41,6 +41,7 @@ import (
 	"github.com/medik8s/self-node-remediation/v5/api/v1alpha1"
 	"github.com/medik8s/self-node-remediation/v5/internal/reboot"
 	"github.com/medik8s/self-node-remediation/v5/internal/utils"
+	"github.com/medik8s/self-node-remediation/v5/internal/watchdogsafety"
 )
 
 const (
@@ -123,6 +124,12 @@ type SelfNodeRemediationReconciler struct {
 	MyNodeName               string
 	MyNamespace              string
 	IsAgent                  bool
+	// FencingGate, when set on an agent, defers remediation while
+	// watchdog maintenance mode is active (spec.watchdogMode=Disarmed):
+	// the CR is not executed, a warning event is emitted, and NHC's own
+	// timeout semantics apply (pause NHC when disarming - runbook).
+	// Detection and reporting stay on; the CR resumes when re-armed.
+	FencingGate reboot.FencingGate
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -179,6 +186,19 @@ func (r *SelfNodeRemediationReconciler) ReconcileAgent(ctx context.Context, req 
 	phase := r.getPhase(snr)
 	switch phase {
 	case preRebootCompletedPhase:
+		// Agent-side maintenance-mode gating (watchdogMode=Disarmed):
+		// remediation CRs targeting this node are not executed while
+		// fencing is suppressed. A warning event makes the deferral
+		// visible to NHC and admins; NHC's own timeout semantics apply
+		// (pause NHC when disarming - runbook). The requeue resumes the
+		// remediation once re-armed.
+		if r.IsAgent && r.FencingGate != nil && !r.FencingGate.FencingAllowed() {
+			r.logger.Info("remediation deferred: watchdog maintenance mode is active")
+			r.Recorder.Event(snr, corev1.EventTypeWarning, watchdogsafety.EventReasonRemediationDeferred,
+				"remediation deferred: watchdog maintenance mode (watchdogMode=Disarmed); "+
+					"detection stays on, fencing is suppressed until re-armed")
+			return ctrl.Result{RequeueAfter: time.Minute}, nil
+		}
 		r.logger.Info("node reboot not completed yet, start rebooting")
 		node, err := r.getNodeFromSnr(ctx, snr)
 		if err != nil {

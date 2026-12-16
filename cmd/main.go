@@ -70,6 +70,7 @@ import (
 	"github.com/medik8s/self-node-remediation/v5/internal/template"
 	"github.com/medik8s/self-node-remediation/v5/internal/utils"
 	"github.com/medik8s/self-node-remediation/v5/internal/watchdog"
+	"github.com/medik8s/self-node-remediation/v5/internal/watchdogsafety"
 	webhookv1alpha1 "github.com/medik8s/self-node-remediation/v5/internal/webhook/v1alpha1"
 	"github.com/medik8s/self-node-remediation/v5/version"
 	//+kubebuilder:scaffold:imports
@@ -428,6 +429,23 @@ func initSelfNodeRemediationAgent(mgr manager.Manager) {
 		setupLog.Error(watchdogErr, "failed to init watchdog")
 	}
 
+	// Watchdog safety: read the config CR BEFORE the watchdog opens any
+	// device (the device is opened when the manager starts the watchdog).
+	// An agent restarting while spec.watchdogMode=Disarmed stays
+	// disarmed; a running nowayout device left by a previous agent is
+	// adopted into nowayout-hold; the nowayout policy gates arming.
+	startupConfig := watchdogsafety.ReadConfig(mgr.GetAPIReader(), ns)
+	safetyMgr := watchdogsafety.New(watchdogsafety.Config{
+		NodeName:  myNodeName,
+		Namespace: ns,
+		Watchdog:  wd,
+		Client:    mgr.GetClient(),
+		Reader:    mgr.GetAPIReader(),
+		Recorder:  mgr.GetEventRecorderFor("WatchdogSafety"),
+		Logger:    ctrl.Log.WithName("watchdog-safety"),
+	}, startupConfig)
+	safetyMgr.ApplyConfig(startupConfig)
+
 	if wd != nil {
 		if err = mgr.Add(wd); err != nil {
 			setupLog.Error(err, "failed to add watchdog to the manager")
@@ -436,6 +454,14 @@ func initSelfNodeRemediationAgent(mgr manager.Manager) {
 	}
 	if err = mgr.Add(utils.NewAnnotationUpdater(wd, myNodeName, mgr.GetAPIReader(), mgr.GetClient())); err != nil {
 		setupLog.Error(err, "failed to queue annotation update", "annotation", utils.IsRebootCapableAnnotation)
+		os.Exit(1)
+	}
+
+	// The config-CR watch is the live-disarm propagation path: agents
+	// react to watchdogMode changes in place, no DaemonSet roll, no pod
+	// restart, no eviction.
+	if err = safetyMgr.SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "failed to set up the watchdog-safety config watch")
 		os.Exit(1)
 	}
 
@@ -465,7 +491,10 @@ func initSelfNodeRemediationAgent(mgr manager.Manager) {
 		// software reboot when the configuration explicitly disables it.
 		rebooter = reboot.NewDisabledRebooter(watchdogErr)
 	} else {
-		rebooter = reboot.NewWatchdogRebooter(wd, ctrl.Log.WithName("rebooter"))
+		// The fencing gate suppresses ALL self-initiated reboots (watchdog
+		// stop-petting AND software reboot) while watchdog maintenance
+		// mode is active.
+		rebooter = reboot.NewWatchdogRebooterWithGate(wd, ctrl.Log.WithName("rebooter"), safetyMgr)
 	}
 
 	// init certificate reader
@@ -508,6 +537,10 @@ func initSelfNodeRemediationAgent(mgr manager.Manager) {
 		MyNodeName:  myNodeName,
 		MyNamespace: ns,
 		IsAgent:     true,
+		// Agent-side maintenance-mode deferral: remediation CRs targeting
+		// this node are not executed (warning event) while watchdog
+		// maintenance mode is active; they resume when re-armed.
+		FencingGate: safetyMgr,
 	}
 
 	if err = snrReconciler.SetupWithManager(mgr); err != nil {

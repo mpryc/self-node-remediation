@@ -26,7 +26,10 @@ require (
 	sigs.k8s.io/controller-runtime v0.24.1 // matches k8s 1.34
 )
 
-require github.com/openshift/controller-runtime-common v0.0.0-20260813135806-e1187ec555fc
+require (
+	github.com/openshift/controller-runtime-common v0.0.0-20260813135806-e1187ec555fc
+	github.com/prometheus/client_golang v1.23.2
+)
 
 require (
 	cel.dev/expr v0.25.3 // indirect
@@ -74,7 +77,6 @@ require (
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
 	github.com/openshift/library-go v0.0.0-20260807194649-ee0a87843dda // indirect
 	github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2 // indirect
-	github.com/prometheus/client_golang v1.23.2 // indirect
 	github.com/prometheus/client_model v0.6.2 // indirect
 	github.com/prometheus/common v0.67.5 // indirect
 	github.com/prometheus/procfs v0.19.2 // indirect
@@ -120,6 +122,12 @@ require (
 )
 
 replace (
+	// TODO(watchdog-safety): replace with the tagged medik8s/common release
+	// once pkg/watchdoginfo is tagged upstream after merge. Until then this
+	// pins the watchdog-safety branch of the fork
+	// (github.com/mpryc/common, branch watchdog-safety) - same flow as
+	// pkg/boundary (go.mod replace on operator branches until tagged).
+	github.com/medik8s/common => github.com/mpryc/common v1.17.1-0.20261217063948-0f107e4855b0
 	sigs.k8s.io/cluster-api-provider-aws => github.com/openshift/cluster-api-provider-aws v0.2.1-0.20201216171336-0b00fb8d96ac
 	sigs.k8s.io/cluster-api-provider-azure => github.com/openshift/cluster-api-provider-azure v0.1.0-alpha.3.0.20201209184807-075372e2ed03
 )

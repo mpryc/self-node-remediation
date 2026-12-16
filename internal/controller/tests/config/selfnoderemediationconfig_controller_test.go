@@ -506,8 +506,12 @@ var _ = Describe("SNR Config Test", func() {
 				}, 10*time.Second, 250*time.Millisecond).Should(Succeed())
 
 				// a later change of the configuration reaches the agents too
-				config.Spec.PeerTopologyKey = ""
-				Expect(k8sClient.Update(context.Background(), config)).To(Succeed())
+				// (re-fetch + retry: the controller also writes the config
+				// status - the watchdog rollup - so a stale object conflicts)
+				updateConfigWithRetry(context.Background(), client.ObjectKeyFromObject(config),
+					func(c *selfnoderemediationv1alpha1.SelfNodeRemediationConfig) {
+						c.Spec.PeerTopologyKey = ""
+					})
 				Eventually(func(g Gomega) {
 					ds = &appsv1.DaemonSet{}
 					g.Expect(k8sClient.Get(context.Background(), dsKey, ds)).Should(BeNil())
@@ -536,9 +540,12 @@ var _ = Describe("SNR Config Test", func() {
 
 				}, 10*time.Second, 250*time.Millisecond).Should(Succeed())
 
-				//update configuration
-				config.Spec.PeerUpdateInterval = &metav1.Duration{Duration: time.Second * 10}
-				Expect(k8sClient.Update(context.Background(), config)).To(Succeed())
+				//update configuration (re-fetch + retry: the controller
+				// also writes the config status - the watchdog rollup)
+				updateConfigWithRetry(context.Background(), client.ObjectKeyFromObject(config),
+					func(c *selfnoderemediationv1alpha1.SelfNodeRemediationConfig) {
+						c.Spec.PeerUpdateInterval = &metav1.Duration{Duration: time.Second * 10}
+					})
 
 				Eventually(func(g Gomega) {
 					ds = &appsv1.DaemonSet{}
@@ -582,9 +589,12 @@ var _ = Describe("SNR Config Test", func() {
 					verifyNodeSelectorTerms(g)
 				}, 10*time.Second, 250*time.Millisecond).Should(Succeed())
 
-				//update configuration
-				config.Spec.PeerUpdateInterval = &metav1.Duration{Duration: time.Second * 10}
-				Expect(k8sClient.Update(context.Background(), config)).To(Succeed())
+				//update configuration (re-fetch + retry: the controller
+				// also writes the config status - the watchdog rollup)
+				updateConfigWithRetry(context.Background(), client.ObjectKeyFromObject(config),
+					func(c *selfnoderemediationv1alpha1.SelfNodeRemediationConfig) {
+						c.Spec.PeerUpdateInterval = &metav1.Duration{Duration: time.Second * 10}
+					})
 
 				Eventually(func(g Gomega) {
 					ds = &appsv1.DaemonSet{}
@@ -829,3 +839,160 @@ func setSNRStatusDisabled(snr *selfnoderemediationv1alpha1.SelfNodeRemediation) 
 		g.Expect(k8sClient.Status().Update(context.Background(), snrTmp)).To(Succeed())
 	}, 10*time.Second, 250*time.Millisecond).Should(Succeed())
 }
+
+// updateConfigWithRetry re-fetches the config CR and applies the mutation,
+// retrying on conflicts: the controller now also writes the config status
+// (the watchdog rollup), so a stale object can 409.
+func updateConfigWithRetry(ctx context.Context, key client.ObjectKey, mutate func(*selfnoderemediationv1alpha1.SelfNodeRemediationConfig)) {
+	Eventually(func(g Gomega) {
+		fetched := &selfnoderemediationv1alpha1.SelfNodeRemediationConfig{}
+		g.Expect(k8sClient.Get(ctx, key, fetched)).Should(Succeed())
+		mutate(fetched)
+		g.Expect(k8sClient.Update(ctx, fetched)).Should(Succeed())
+	}, 10*time.Second, 250*time.Millisecond).Should(Succeed())
+}
+
+var _ = Describe("SNR Config Watchdog Rollup Test", func() {
+	var config *selfnoderemediationv1alpha1.SelfNodeRemediationConfig
+	var nodes []*corev1.Node
+
+	reportAnnotations := func(state, nowayout string, generation int64) map[string]string {
+		return map[string]string{
+			"self-node-remediation.medik8s.io/watchdog-state":               state,
+			"self-node-remediation.medik8s.io/watchdog-nowayout":            nowayout,
+			"self-node-remediation.medik8s.io/watchdog-observed-generation": strconv.FormatInt(generation, 10),
+			"self-node-remediation.medik8s.io/watchdog-report-time":         time.Now().UTC().Format(time.RFC3339),
+		}
+	}
+
+	createNode := func(name string, annotations map[string]string) *corev1.Node {
+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+			Name:        name,
+			Annotations: annotations,
+		}}
+		Expect(k8sClient.Create(context.Background(), node)).To(Succeed())
+		return node
+	}
+
+	BeforeEach(func() {
+		config = shared.GenerateTestConfig()
+		nodes = nil
+	})
+
+	AfterEach(func() {
+		// Delete the test nodes first (their annotations trigger
+		// reconciles), then the config.
+		for _, node := range nodes {
+			_ = k8sClient.Delete(context.Background(), node)
+		}
+		tmpConfig := &selfnoderemediationv1alpha1.SelfNodeRemediationConfig{}
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(context.Background(), client.ObjectKeyFromObject(config), tmpConfig)).To(Succeed())
+			g.Expect(k8sClient.Delete(context.Background(), tmpConfig)).To(Succeed())
+		}, 10*time.Second, 250*time.Millisecond).Should(Succeed())
+	})
+
+	It("aggregates fresh, generation-current reports into the strict rollup", func() {
+		Expect(k8sClient.Create(context.Background(), config)).To(Succeed())
+
+		// The generation the agents must echo.
+		createdConfig := &selfnoderemediationv1alpha1.SelfNodeRemediationConfig{}
+		configKey := client.ObjectKeyFromObject(config)
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(context.Background(), configKey, createdConfig)).To(Succeed())
+		}, 10*time.Second, 250*time.Millisecond).Should(Succeed())
+		generation := createdConfig.Generation
+
+		nodeA := createNode("rollup-node-a", reportAnnotations("armed", "false", generation))
+		nodeB := createNode("rollup-node-b", reportAnnotations("disarmed", "false", generation))
+		nodes = []*corev1.Node{nodeA, nodeB}
+
+		// Mixed states: never True for either gate, and both nodes are
+		// listed by their state.
+		Eventually(func(g Gomega) {
+			fetched := &selfnoderemediationv1alpha1.SelfNodeRemediationConfig{}
+			g.Expect(k8sClient.Get(context.Background(), configKey, fetched)).To(Succeed())
+			g.Expect(fetched.Status.Watchdog).NotTo(BeNil())
+			g.Expect(fetched.Status.Watchdog.Nodes.Armed).To(ContainElement("rollup-node-a"))
+			g.Expect(fetched.Status.Watchdog.Nodes.Disarmed).To(ContainElement("rollup-node-b"))
+			g.Expect(fetched.Status.Watchdog.ObservedGeneration).To(Equal(generation))
+
+			disarmed := meta.FindStatusCondition(fetched.Status.Conditions, "WatchdogsDisarmed")
+			g.Expect(disarmed).NotTo(BeNil())
+			g.Expect(disarmed.Status).To(Equal(metav1.ConditionFalse))
+			g.Expect(disarmed.Reason).To(Equal("PartialDisarm"))
+			g.Expect(disarmed.Message).To(ContainSubstring("rollup-node-a"))
+
+			armed := meta.FindStatusCondition(fetched.Status.Conditions, "WatchdogsArmed")
+			g.Expect(armed).NotTo(BeNil())
+			g.Expect(armed.Status).To(Equal(metav1.ConditionFalse))
+			g.Expect(armed.Reason).To(Equal("PartialArm"))
+		}, 20*time.Second, 250*time.Millisecond).Should(Succeed())
+
+		// Node A joins the disarm: the strict gate goes green.
+		nodeA.Annotations["self-node-remediation.medik8s.io/watchdog-state"] = "disarmed"
+		Expect(k8sClient.Update(context.Background(), nodeA)).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			fetched := &selfnoderemediationv1alpha1.SelfNodeRemediationConfig{}
+			g.Expect(k8sClient.Get(context.Background(), configKey, fetched)).To(Succeed())
+			g.Expect(fetched.Status.Watchdog).NotTo(BeNil())
+			g.Expect(fetched.Status.Watchdog.Nodes.Disarmed).To(ConsistOf("rollup-node-a", "rollup-node-b"))
+
+			disarmed := meta.FindStatusCondition(fetched.Status.Conditions, "WatchdogsDisarmed")
+			g.Expect(disarmed).NotTo(BeNil())
+			g.Expect(disarmed.Status).To(Equal(metav1.ConditionTrue))
+			g.Expect(disarmed.Reason).To(Equal("AllNodesDisarmed"))
+		}, 20*time.Second, 250*time.Millisecond).Should(Succeed())
+
+		// Stale reports never confirm anything: an old-generation report
+		// on node B downgrades the rollup to AgentReportsStale.
+		nodeB.Annotations["self-node-remediation.medik8s.io/watchdog-observed-generation"] = "999"
+		Expect(k8sClient.Update(context.Background(), nodeB)).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			fetched := &selfnoderemediationv1alpha1.SelfNodeRemediationConfig{}
+			g.Expect(k8sClient.Get(context.Background(), configKey, fetched)).To(Succeed())
+			g.Expect(fetched.Status.Watchdog.Nodes.Stale).To(ContainElement("rollup-node-b"))
+
+			disarmed := meta.FindStatusCondition(fetched.Status.Conditions, "WatchdogsDisarmed")
+			g.Expect(disarmed).NotTo(BeNil())
+			g.Expect(disarmed.Status).To(Equal(metav1.ConditionFalse))
+			g.Expect(disarmed.Reason).To(Equal("AgentReportsStale"))
+		}, 20*time.Second, 250*time.Millisecond).Should(Succeed())
+	})
+
+	It("flags nowayout findings durably (across stale reports)", func() {
+		Expect(k8sClient.Create(context.Background(), config)).To(Succeed())
+
+		createdConfig := &selfnoderemediationv1alpha1.SelfNodeRemediationConfig{}
+		configKey := client.ObjectKeyFromObject(config)
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(context.Background(), configKey, createdConfig)).To(Succeed())
+		}, 10*time.Second, 250*time.Millisecond).Should(Succeed())
+
+		nodeC := createNode("rollup-node-c", reportAnnotations("nowayout-hold", "true", createdConfig.Generation))
+		nodes = []*corev1.Node{nodeC}
+
+		Eventually(func(g Gomega) {
+			fetched := &selfnoderemediationv1alpha1.SelfNodeRemediationConfig{}
+			g.Expect(k8sClient.Get(context.Background(), configKey, fetched)).To(Succeed())
+			g.Expect(fetched.Status.Watchdog).NotTo(BeNil())
+			g.Expect(fetched.Status.Watchdog.Nodes.NowayoutHold).To(ContainElement("rollup-node-c"))
+
+			nowayout := meta.FindStatusCondition(fetched.Status.Conditions, "WatchdogNowayoutDetected")
+			g.Expect(nowayout).NotTo(BeNil())
+			g.Expect(nowayout.Status).To(Equal(metav1.ConditionTrue))
+			g.Expect(nowayout.Reason).To(Equal("NowayoutDetected"))
+			g.Expect(nowayout.Message).To(ContainSubstring("rollup-node-c"))
+
+			// A hold node blocks the disarm with the planned-reboot
+			// action in the message.
+			disarmed := meta.FindStatusCondition(fetched.Status.Conditions, "WatchdogsDisarmed")
+			g.Expect(disarmed).NotTo(BeNil())
+			g.Expect(disarmed.Status).To(Equal(metav1.ConditionFalse))
+			g.Expect(disarmed.Reason).To(Equal("PartialDisarm"))
+			g.Expect(disarmed.Message).To(ContainSubstring("controlled node reboot"))
+		}, 20*time.Second, 250*time.Millisecond).Should(Succeed())
+	})
+})

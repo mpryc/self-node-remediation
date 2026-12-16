@@ -253,15 +253,208 @@ spec:
                   ApiCheckInterval, ApiServerTimeout, MaxApiErrorThreshold, PeerDialTimeout, and PeerRequestTimeout fields,
                   and the unhealthy node's individual watchdog timeout.
                 type: integer
+              watchdogDisarmPolicy:
+                allOf:
+                - enum:
+                  - Block
+                  - AllowWithWarning
+                - enum:
+                  - Block
+                  - AllowWithWarning
+                description: |-
+                  WatchdogDisarmPolicy controls whether in-flight remediation may hold a disarm request back.
+                  - Block (default): before disarming, an agent checks for non-terminal SelfNodeRemediation CRs
+                    targeting its node and defers the disarm while any exist (reported via the
+                    WatchdogDisarmBlocked condition).
+                  - AllowWithWarning: override the gate for emergencies (e.g. API outages where the gate
+                    cannot answer).
+                type: string
               watchdogFilePath:
                 default: /dev/watchdog
                 description: WatchdogFilePath is the watchdog file path that should
                   be available on each node, e.g. /dev/watchdog.
                 type: string
+              watchdogMode:
+                allOf:
+                - enum:
+                  - Armed
+                  - Disarmed
+                - enum:
+                  - Armed
+                  - Disarmed
+                description: |-
+                  WatchdogMode selects whether agents hold and pet their watchdogs (fencing live) or run in
+                  maintenance mode. When set to Disarmed, every agent on every node disarms IN PLACE - without
+                  restarting or evicting any agent - and suppresses all self-initiated fencing (watchdog
+                  stop-petting AND software reboot) while detection and reporting stay on. Agents read this
+                  field before opening any device, so an agent restarting while Disarmed stays disarmed, and
+                  re-arming (setting Armed) is allowed at any time and only restores fencing.
+                  Changing this field does NOT roll the agent DaemonSet; agents watch the config CR.
+                  The pre-upgrade runbook becomes: patch watchdogMode=Disarmed, wait for the WatchdogsDisarmed
+                  condition, upgrade, patch back to Armed, wait for WatchdogsArmed.
+                  Absent means Armed (current behavior).
+                type: string
+              watchdogNowayoutPolicy:
+                allOf:
+                - enum:
+                  - WarnAndArm
+                  - Refuse
+                  - AllowNowayout
+                - enum:
+                  - WarnAndArm
+                  - Refuse
+                  - AllowNowayout
+                description: |-
+                  WatchdogNowayoutPolicy controls how agents arm a watchdog device whose effective nowayout
+                  state was probed. A nowayout watchdog can never be stopped once started (not by the magic
+                  close, not by killing the agent); if the agent is evicted on such a node the node reboots
+                  unconditionally when the timeout expires. The probe result is always detected and reported
+                  (node annotations, node condition, metrics, this CR's status); this policy only decides
+                  whether arming proceeds:
+                  - WarnAndArm (default; absent = today's behavior): arm and warn loudly on every channel.
+                  - Refuse: do not arm a nowayout (or unknown-state) device; the node keeps reboot capability
+                    through the existing isSoftwareRebootEnabled fallback.
+                  - AllowNowayout: explicit opt-in to arm anyway (the admission webhook warns on set).
+                type: string
             type: object
           status:
             description: SelfNodeRemediationConfigStatus defines the observed state
               of SelfNodeRemediationConfig
+            properties:
+              conditions:
+                description: |-
+                  Conditions represent the latest available observations of the
+                  watchdog safety state. The WatchdogsDisarmed condition is strict:
+                  True only when every applicable node reports a confirmed disarm for
+                  the current generation, within the freshness window (this is the
+                  pre-upgrade gate: `kubectl wait --for=condition=WatchdogsDisarmed=true
+                  selfnoderemediationconfig/self-node-remediation-config`).
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              watchdog:
+                description: |-
+                  Watchdog aggregates the agents' per-node watchdog reports into the
+                  cluster-wide state admins and automation wait on. Written by the
+                  operator controller; the per-node truth is agent-owned (node
+                  annotations and the SNRWatchdogArmed node condition).
+                properties:
+                  mode:
+                    description: Mode is the last effected watchdog mode.
+                    enum:
+                    - Armed
+                    - Disarmed
+                    type: string
+                  nodes:
+                    description: Nodes groups the node names by their current report
+                      state.
+                    properties:
+                      armed:
+                        description: Armed lists nodes whose agent holds and pets
+                          the watchdog (fencing live).
+                        items:
+                          type: string
+                        type: array
+                      armingBlocked:
+                        description: |-
+                          ArmingBlocked lists nodes that run unarmed by design (nowayout
+                          detected under watchdogNowayoutPolicy: Refuse).
+                        items:
+                          type: string
+                        type: array
+                      disarmed:
+                        description: |-
+                          Disarmed lists nodes whose watchdog was verified stopped (sysfs
+                          state == "inactive") after watchdogMode=Disarmed was applied.
+                        items:
+                          type: string
+                        type: array
+                      nowayoutHold:
+                        description: |-
+                          NowayoutHold lists nodes whose armed nowayout watchdog could not be
+                          stopped: the agent pets it forever and fencing is suppressed. NOT a
+                          disarm - plan a controlled node reboot as part of the maintenance
+                          window.
+                        items:
+                          type: string
+                        type: array
+                      stale:
+                        description: |-
+                          Stale lists nodes whose reports are not generation-current within
+                          the freshness window. Treat the fencing state as unknown for them.
+                        items:
+                          type: string
+                        type: array
+                      unknown:
+                        description: Unknown lists nodes whose watchdog state cannot
+                          be determined.
+                        items:
+                          type: string
+                        type: array
+                    type: object
+                  observedGeneration:
+                    description: |-
+                      ObservedGeneration is the config generation the per-node reports
+                      below refer to. Reports from an older generation never confirm a
+                      newer request.
+                    format: int64
+                    type: integer
+                type: object
             type: object
         type: object
     served: true

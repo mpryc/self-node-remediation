@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/medik8s/common/pkg/watchdoginfo"
 	pkgerrors "github.com/pkg/errors"
 
 	v1 "k8s.io/api/apps/v1"
@@ -31,6 +32,7 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -40,7 +42,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	selfnoderemediationv1alpha1 "github.com/medik8s/self-node-remediation/v5/api/v1alpha1"
 	"github.com/medik8s/self-node-remediation/v5/internal/apply"
@@ -48,6 +52,7 @@ import (
 	"github.com/medik8s/self-node-remediation/v5/internal/reboot"
 	"github.com/medik8s/self-node-remediation/v5/internal/render"
 	"github.com/medik8s/self-node-remediation/v5/internal/utils"
+	"github.com/medik8s/self-node-remediation/v5/internal/watchdogsafety"
 )
 
 const (
@@ -121,7 +126,132 @@ func (r *SelfNodeRemediationConfigReconciler) Reconcile(ctx context.Context, req
 		return ctrl.Result{}, err
 	}
 
+	// Aggregate the agents' per-node watchdog reports into the config
+	// CR's status (strict completion semantics: WatchdogsDisarmed=True
+	// only on positive, generation-current evidence). Requeue so reports
+	// aging past the freshness window downgrade the rollup even without
+	// further events.
+	requeueAfter, err := r.updateWatchdogStatus(ctx, config)
+	if err != nil {
+		if errors.IsConflict(err) {
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
+		return ctrl.Result{}, err
+	}
+	if requeueAfter > 0 {
+		return ctrl.Result{RequeueAfter: requeueAfter}, nil
+	}
+
 	return ctrl.Result{}, nil
+}
+
+// updateWatchdogStatus aggregates the agents' node reports into
+// status.watchdog and the Watchdogs* conditions. The computation is shared
+// with SBR (pkg/watchdoginfo.Aggregate) so the strict completion semantics
+// are identical. It returns a requeue interval for freshness aging (a node
+// going silent must downgrade the rollup without needing a new event).
+func (r *SelfNodeRemediationConfigReconciler) updateWatchdogStatus(ctx context.Context, config *selfnoderemediationv1alpha1.SelfNodeRemediationConfig) (time.Duration, error) {
+	nodes := &corev1.NodeList{}
+	if err := r.List(ctx, nodes); err != nil {
+		return 0, fmt.Errorf("failed to list nodes for the watchdog rollup: %w", err)
+	}
+
+	reports := make([]watchdoginfo.NodeReport, 0, len(nodes.Items))
+	for i := range nodes.Items {
+		if report, ok := watchdogsafety.ParseNodeReport(&nodes.Items[i]); ok {
+			reports = append(reports, report)
+		}
+	}
+
+	// The rollup only engages when watchdog reporting is active (agent
+	// reports exist or a previous rollup was written): a cluster running
+	// pre-upgrade agents without the watchdog annotations behaves exactly
+	// as before - no conditions, no requeue.
+	if len(reports) == 0 && config.Status.Watchdog == nil {
+		return 0, nil
+	}
+
+	desired := watchdoginfo.Mode(config.Spec.GetWatchdogMode())
+	freshness := watchdogsafety.FreshnessWindow
+	rollup := watchdoginfo.Aggregate(desired, config.Generation, reports, time.Now(), freshness)
+	mode := config.Spec.GetWatchdogMode()
+	newWatchdogStatus := &selfnoderemediationv1alpha1.SelfNodeRemediationConfigWatchdogStatus{
+		Mode:               mode,
+		ObservedGeneration: config.Generation,
+		Nodes: selfnoderemediationv1alpha1.SelfNodeRemediationConfigWatchdogNodeLists{
+			Armed:         rollup.Nodes.Armed,
+			Disarmed:      rollup.Nodes.Disarmed,
+			NowayoutHold:  rollup.Nodes.NowayoutHold,
+			ArmingBlocked: rollup.Nodes.ArmingBlocked,
+			Unknown:       rollup.Nodes.Unknown,
+			Stale:         rollup.Nodes.Stale,
+		},
+	}
+
+	if statusEqual(config.Status.Watchdog, newWatchdogStatus) &&
+		conditionsEqual(config.Status.Conditions, rollup) {
+		// Nothing changed: skip the API write (and the condition
+		// lastTransitionTime churn).
+		return freshness / 2, nil
+	}
+
+	config.Status.Watchdog = newWatchdogStatus
+	meta.SetStatusCondition(&config.Status.Conditions, rollup.Disarmed)
+	meta.SetStatusCondition(&config.Status.Conditions, rollup.Armed)
+	meta.SetStatusCondition(&config.Status.Conditions, rollup.DisarmBlocked)
+	meta.SetStatusCondition(&config.Status.Conditions, rollup.NowayoutDetected)
+
+	r.Log.Info("updating watchdog status rollup",
+		"mode", mode,
+		"disarmed", rollup.Disarmed.Status, "disarmedReason", rollup.Disarmed.Reason,
+		"armed", rollup.Armed.Status, "armedReason", rollup.Armed.Reason,
+		"reports", len(reports))
+
+	if err := r.Status().Update(ctx, config); err != nil {
+		return 0, err
+	}
+	return freshness / 2, nil
+}
+
+// statusEqual compares the existing and the freshly computed watchdog
+// status field by field (the node lists are slices, so == does not work).
+func statusEqual(existing, next *selfnoderemediationv1alpha1.SelfNodeRemediationConfigWatchdogStatus) bool {
+	if existing == nil || next == nil {
+		return existing == next
+	}
+	return existing.Mode == next.Mode &&
+		existing.ObservedGeneration == next.ObservedGeneration &&
+		stringSlicesEqual(existing.Nodes.Armed, next.Nodes.Armed) &&
+		stringSlicesEqual(existing.Nodes.Disarmed, next.Nodes.Disarmed) &&
+		stringSlicesEqual(existing.Nodes.NowayoutHold, next.Nodes.NowayoutHold) &&
+		stringSlicesEqual(existing.Nodes.ArmingBlocked, next.Nodes.ArmingBlocked) &&
+		stringSlicesEqual(existing.Nodes.Unknown, next.Nodes.Unknown) &&
+		stringSlicesEqual(existing.Nodes.Stale, next.Nodes.Stale)
+}
+
+func stringSlicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// conditionsEqual reports whether the four rollup conditions are already
+// present on the status with the same status+reason (messages can be long;
+// they are compared too - the rollup is deterministic).
+func conditionsEqual(existing []metav1.Condition, rollup watchdoginfo.Rollup) bool {
+	for _, next := range []metav1.Condition{rollup.Disarmed, rollup.Armed, rollup.DisarmBlocked, rollup.NowayoutDetected} {
+		current := meta.FindStatusCondition(existing, next.Type)
+		if current == nil || current.Status != next.Status || current.Reason != next.Reason || current.Message != next.Message {
+			return false
+		}
+	}
+	return true
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -129,6 +259,37 @@ func (r *SelfNodeRemediationConfigReconciler) SetupWithManager(mgr ctrl.Manager)
 	generationChangePredicate := predicate.GenerationChangedPredicate{}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&selfnoderemediationv1alpha1.SelfNodeRemediationConfig{}).
+		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, _ client.Object) []reconcile.Request {
+			// Any watchdog-report change on any node re-triggers the
+			// rollup (the predicate below filters to relevant ones).
+			return []reconcile.Request{{NamespacedName: types.NamespacedName{
+				Namespace: r.Namespace,
+				Name:      selfnoderemediationv1alpha1.ConfigCRName,
+			}}}
+		}), builder.WithPredicates(
+			predicate.Funcs{
+				// Only reconcile on watchdog-report changes: the agents
+				// refresh their annotations every report interval, and
+				// node churn unrelated to watchdogs must not spam the
+				// config reconciler.
+				UpdateFunc: func(ev event.UpdateEvent) bool {
+					oldNode, oldOK := ev.ObjectOld.(*corev1.Node)
+					newNode, newOK := ev.ObjectNew.(*corev1.Node)
+					if !oldOK || !newOK {
+						return false
+					}
+					return watchdogReportChanged(oldNode, newNode)
+				},
+				CreateFunc: func(ev event.CreateEvent) bool {
+					node, ok := ev.Object.(*corev1.Node)
+					return ok && watchdogsafety.HasWatchdogReportNodeAnnotation(node)
+				},
+				DeleteFunc: func(ev event.DeleteEvent) bool {
+					node, ok := ev.Object.(*corev1.Node)
+					return ok && watchdogsafety.HasWatchdogReportNodeAnnotation(node)
+				},
+			},
+		)).
 		Owns(&v1.DaemonSet{}, builder.WithPredicates(
 			// only
 			predicate.Funcs{
@@ -155,6 +316,24 @@ func (r *SelfNodeRemediationConfigReconciler) SetupWithManager(mgr ctrl.Manager)
 
 func join(sep string, s []string) string {
 	return strings.Join(s, sep)
+}
+
+// watchdogReportChanged reports whether the agent-written watchdog report
+// annotations differ between two versions of a node.
+func watchdogReportChanged(oldNode, newNode *corev1.Node) bool {
+	keys := []string{
+		watchdogsafety.WatchdogStateAnnotation,
+		watchdogsafety.WatchdogNowayoutAnnotation,
+		watchdogsafety.WatchdogObservedGenerationAnnotation,
+		watchdogsafety.WatchdogReportTimeAnnotation,
+		watchdogsafety.WatchdogDisarmBlockedByAnnotation,
+	}
+	for _, key := range keys {
+		if oldNode.Annotations[key] != newNode.Annotations[key] {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *SelfNodeRemediationConfigReconciler) syncConfigDaemonSet(ctx context.Context, snrConfig *selfnoderemediationv1alpha1.SelfNodeRemediationConfig) error {

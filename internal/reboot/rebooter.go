@@ -42,18 +42,47 @@ type watchdogRebooter struct {
 	wd                 watchdog.Watchdog
 	log                logr.Logger
 	softwareRebootHook func() error
+	// fencingGate, when set, suppresses ALL self-initiated reboots while
+	// watchdog maintenance mode is active (watchdogMode=Disarmed): no
+	// watchdog stop-petting and no software reboot. The agent keeps
+	// detecting and reporting; it only stops holding the trigger.
+	fencingGate FencingGate
 }
 
-func NewWatchdogRebooter(wd watchdog.Watchdog, log logr.Logger) Rebooter {
+// FencingGate reports whether self-initiated fencing may run. It is
+// implemented by the watchdog-safety manager (backed by the maintenance
+// lifecycle's atomic maintenance flag).
+type FencingGate interface {
+	FencingAllowed() bool
+}
+
+// NewWatchdogRebooterWithGate returns a watchdog rebooter whose
+// self-initiated reboots (watchdog and software) are suppressed while the
+// gate reports maintenance mode.
+func NewWatchdogRebooterWithGate(wd watchdog.Watchdog, log logr.Logger, gate FencingGate) Rebooter {
 	wdRebooter := &watchdogRebooter{
-		wd:  wd,
-		log: log,
+		wd:          wd,
+		log:         log,
+		fencingGate: gate,
 	}
 	wdRebooter.softwareRebootHook = wdRebooter.softwareReboot
 	return wdRebooter
 }
 
+func NewWatchdogRebooter(wd watchdog.Watchdog, log logr.Logger) Rebooter {
+	return NewWatchdogRebooterWithGate(wd, log, nil)
+}
+
 func (r *watchdogRebooter) Reboot() error {
+	// Fencing gate: maintenance mode means no self-initiated reboot of
+	// any kind. The remediation that asked for this reboot is deferred by
+	// the agent-side controller (with a warning event); the api-check
+	// path simply logs. Detection and reporting keep running.
+	if r.fencingGate != nil && !r.fencingGate.FencingAllowed() {
+		r.log.Info("fencing suppressed: watchdog maintenance mode is active (watchdogMode=Disarmed); skipping self-initiated reboot")
+		return nil
+	}
+
 	if r.wd == nil {
 		r.log.Info("no watchdog is present on this host, trying software reboot")
 		//we couldn't init a watchdog so far but requested to be rebooted. we issue a software reboot

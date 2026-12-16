@@ -185,6 +185,56 @@ var _ = Describe("SelfNodeRemediationConfig Validation", func() {
 			Expect(len(warnings)).To(Equal(0))
 		})
 	})
+
+	Describe("Watchdog Safety Validation", func() {
+		var snrc *remediationv1alpha1.SelfNodeRemediationConfig
+
+		BeforeEach(func() {
+			snrc = createTestSelfNodeRemediationConfigCR()
+			snrc.Name = remediationv1alpha1.ConfigCRName
+			_ = os.Setenv("DEPLOYMENT_NAMESPACE", snrc.Namespace)
+		})
+
+		It("should warn when AllowNowayout is set", func() {
+			snrc.Spec.WatchdogNowayoutPolicy = pointerPtr(remediationv1alpha1.WatchdogNowayoutPolicyAllowNowayout)
+
+			warnings, err := validator.ValidateCreate(context.Background(), snrc)
+			Expect(err).To(BeNil())
+			Expect(warnings).To(ContainElement(ContainSubstring("watchdogNowayoutPolicy=AllowNowayout")))
+		})
+
+		It("should warn when Disarmed is requested", func() {
+			snrc.Spec.WatchdogMode = pointerPtr(remediationv1alpha1.WatchdogModeDisarmed)
+
+			warnings, err := validator.ValidateCreate(context.Background(), snrc)
+			Expect(err).To(BeNil())
+			Expect(warnings).To(ContainElement(ContainSubstring("watchdogMode=Disarmed")))
+		})
+
+		It("should not warn for the default posture (absent fields = today)", func() {
+			warnings, err := validator.ValidateCreate(context.Background(), snrc)
+			Expect(err).To(BeNil())
+			Expect(warnings).To(BeEmpty())
+		})
+
+		It("should not warn for Refuse (a hardening posture, not a dangerous one)", func() {
+			snrc.Spec.WatchdogNowayoutPolicy = pointerPtr(remediationv1alpha1.WatchdogNowayoutPolicyRefuse)
+			snrc.Spec.WatchdogDisarmPolicy = pointerPtr(remediationv1alpha1.WatchdogDisarmPolicyBlock)
+
+			warnings, err := validator.ValidateCreate(context.Background(), snrc)
+			Expect(err).To(BeNil())
+			Expect(warnings).To(BeEmpty())
+		})
+
+		It("should warn on update too", func() {
+			snrc.Spec.WatchdogMode = pointerPtr(remediationv1alpha1.WatchdogModeDisarmed)
+			snrcOld := createTestSelfNodeRemediationConfigCR()
+
+			warnings, err := validator.ValidateUpdate(context.Background(), snrcOld, snrc)
+			Expect(err).To(BeNil())
+			Expect(warnings).To(ContainElement(ContainSubstring("watchdogMode=Disarmed")))
+		})
+	})
 })
 
 func testSingleInvalidField(validator *SNRConfigValidator, validationType validationType) {
@@ -561,3 +611,7 @@ func setFieldValue(snrc *remediationv1alpha1.SelfNodeRemediationConfig, fieldNam
 		snrc.Spec.MaxTimeForNoPeersResponse = timeValue
 	}
 }
+
+// pointerPtr is a tiny generic pointer helper (the vendored k8s.io/utils
+// pointer predates pointer.Ptr).
+func pointerPtr[T any](v T) *T { return &v }

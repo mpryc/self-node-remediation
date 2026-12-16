@@ -12,6 +12,7 @@ import (
 	"unsafe"
 
 	"github.com/go-logr/logr"
+	"github.com/medik8s/common/pkg/watchdoginfo"
 	"github.com/pkg/errors"
 	. "golang.org/x/sys/unix"
 )
@@ -95,11 +96,28 @@ func NewLinux(log logr.Logger) (Watchdog, error) {
 		watchdogDevice = newWatchdogDevice
 	}
 
+	// Watchdog safety (RHWA-1597 follow-up, watchdog-safety design): probe
+	// the effective nowayout state of the resolved device BEFORE it is
+	// opened. The probe is strictly read-only sysfs access and never opens
+	// the device (RHWA-1068), so it cannot disturb an existing holder.
+	// softdog supports its own nowayout parameter, so the fallback path is
+	// probed too. The result feeds the arming gate (init) and the node
+	// reporting; it is never cached across opens.
+	prober := watchdoginfo.NewProber()
+	nowayoutProbe := probeNowayout(prober, watchdogDevice, log)
+
 	wd := &linuxWatchdog{
 		log: log,
 	}
 
-	return newSynced(log, wd), nil
+	safety := &SafetyInfo{
+		DevicePath:    watchdogDevice,
+		NowayoutProbe: nowayoutProbe,
+	}
+	synced := newSyncedWithSafety(log, wd, safety)
+	synced.prober = prober
+
+	return synced, nil
 }
 
 // this func returns watchdog path with the latest modification time assuming that
