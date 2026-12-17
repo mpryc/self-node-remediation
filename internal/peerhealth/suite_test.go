@@ -39,6 +39,7 @@ var reader *ReaderWrapper
 var testEnv *envtest.Environment
 var snrReconciler *controller.SelfNodeRemediationReconciler
 var cancelFunc context.CancelFunc
+var peerTrust *boundary.Trust
 
 var _ = BeforeSuite(func() {
 	opts := zap.Options{
@@ -84,7 +85,7 @@ var _ = BeforeSuite(func() {
 	}
 
 	// we need a reconciler for getting last SNR namespace
-	peerTrust, err := boundary.NewTrust("self-node-remediation", boundary.WithTrustedNamespaces("default"))
+	peerTrust, err = boundary.NewTrust("self-node-remediation", boundary.WithTrustedNamespaces("default"))
 	Expect(err).ToNot(HaveOccurred())
 	peerGate, err := boundary.NewGate(peerTrust,
 		boundary.WithClient(k8sClient),

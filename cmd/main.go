@@ -425,8 +425,9 @@ func initSelfNodeRemediationAgent(mgr manager.Manager) {
 	}
 
 	// Same trusted-namespace boundary as the manager: the agent must ignore
-	// foreign-namespace CRs too (it is the component that reboots the node).
-	_, gate := setupBoundary(mgr)
+	// foreign-namespace CRs too (it is the component that reboots the node,
+	// and its peer-health server is the health-check endpoint peers query).
+	trust, gate := setupBoundary(mgr)
 
 	softwareRebootEnabled, err := watchdog.IsSoftwareRebootEnabled()
 	if err != nil {
@@ -529,7 +530,11 @@ func initSelfNodeRemediationAgent(mgr manager.Manager) {
 
 	setupLog.Info("init grpc server")
 	// TODO make port configurable?
-	server, err := peerhealth.NewServer(mgr.GetClient(), mgr.GetAPIReader(), ctrl.Log.WithName("peerhealth").WithName("server"), apiConnectivityCheckConfig.PeerHealthPort, certReader, apiConnectivityCheckConfig.ApiServerTimeout)
+	server, err := peerhealth.NewServer(
+		mgr.GetClient(), mgr.GetAPIReader(),
+		ctrl.Log.WithName("peerhealth").WithName("server"),
+		apiConnectivityCheckConfig.PeerHealthPort, certReader,
+		apiConnectivityCheckConfig.ApiServerTimeout, trust)
 	if err != nil {
 		setupLog.Error(err, "failed to init grpc server")
 		os.Exit(1)

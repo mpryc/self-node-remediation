@@ -66,6 +66,9 @@ var (
 	snrConfig                  *selfnoderemediationv1alpha1.SelfNodeRemediationConfig
 	apiConnectivityCheckConfig *apicheck.ApiConnectivityCheckConfig
 	cfg                        *rest.Config
+	// boundaryTrust is package-level so specs can pass it to the peerhealth
+	// server they start (the health-check serving path is gated too).
+	boundaryTrust *boundary.Trust
 )
 
 var unhealthyNodeNamespacedName = client.ObjectKey{
@@ -180,7 +183,7 @@ var _ = BeforeSuite(func() {
 	// shared.Namespace; snrNamespace (where existing tests place CRs) is
 	// added as a trusted namespace the way the deployment-level env knob
 	// would. Foreign namespaces for the boundary tests are not in the set.
-	boundaryTrust, err := boundary.NewTrust(shared.Namespace, boundary.WithTrustedNamespaces(snrNamespace))
+	boundaryTrust, err = boundary.NewTrust(shared.Namespace, boundary.WithTrustedNamespaces(snrNamespace))
 	Expect(err).ToNot(HaveOccurred())
 	boundaryGate, err := boundary.NewGate(boundaryTrust,
 		boundary.WithClient(k8sClient),
