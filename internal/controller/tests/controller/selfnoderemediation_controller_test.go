@@ -1515,6 +1515,14 @@ var _ = Describe("SNR trusted-namespace boundary", func() {
 		It("is ignored: no finalizer, no taints, no reboot", func() {
 			snrKey := client.ObjectKeyFromObject(boundarySNR)
 
+			By("waiting for the CR to become visible to the cached client")
+			// The cached client can briefly lag behind the create from the
+			// BeforeEach; establish the baseline before the Consistently
+			// below, which would otherwise fail on a transient NotFound.
+			Eventually(func() error {
+				return k8sClient.Client.Get(context.Background(), snrKey, boundarySNR)
+			}, 5*time.Second, 250*time.Millisecond).Should(Succeed())
+
 			By("no finalizer is ever added")
 			Consistently(func() ([]string, error) {
 				err := k8sClient.Client.Get(context.Background(), snrKey, boundarySNR)
